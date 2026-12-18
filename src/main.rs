@@ -242,6 +242,14 @@ async fn serve(path: PathBuf, bind: String, config: Config) -> Result<Value> {
         retry_wake: Arc::new(tokio::sync::Notify::new()),
     };
     let listener = tokio::net::TcpListener::bind(bind).await?;
+    // Android can destroy a listening socket when the bound address disappears (for example a
+    // Tailscale reconnect). axum then retries accept forever without exiting, so probe our own
+    // listener and exit when it stops answering; the service supervisor restarts us.
+    let (lost_tx, lost_rx) = tokio::sync::watch::channel(false);
+    let watchdog_task = tokio::spawn(listener_watchdog(
+        probe_address(listener.local_addr()?),
+        lost_tx,
+    ));
     let refresh = app.clone();
     let refresh_task = tokio::spawn(async move {
         let mut timer = tokio::time::interval(Duration::from_secs(15));
@@ -301,10 +309,11 @@ async fn serve(path: PathBuf, bind: String, config: Config) -> Result<Value> {
     });
     let stopping = app.metrics.stopping.clone();
     let router = Router::new().fallback(any(handler)).with_state(app);
+    let mut lost_shutdown = lost_rx.clone();
     let shutdown = async move {
         let mut term =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
-        tokio::select! {_=tokio::signal::ctrl_c()=>{},_=term.recv()=>{}}
+        tokio::select! {_=tokio::signal::ctrl_c()=>{},_=term.recv()=>{},_=lost_shutdown.wait_for(|lost| *lost)=>{}}
         stopping.store(true, std::sync::atomic::Ordering::Relaxed);
     };
     // Stop accepting immediately on TERM, allow bounded request draining.
@@ -314,13 +323,90 @@ async fn serve(path: PathBuf, bind: String, config: Config) -> Result<Value> {
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
     let server = std::future::IntoFuture::into_future(server);
     tokio::pin!(server);
+    let mut lost_outer = lost_rx.clone();
     tokio::select! {
         result=&mut server=>{result?;},
-        _=async{tokio::select!{_=term.recv()=>{},_=tokio::signal::ctrl_c()=>{}}}=>{let _=tokio::time::timeout(Duration::from_secs(8),&mut server).await;},
+        _=async{tokio::select!{_=term.recv()=>{},_=tokio::signal::ctrl_c()=>{},_=lost_outer.wait_for(|lost| *lost)=>{}}}=>{let _=tokio::time::timeout(Duration::from_secs(8),&mut server).await;},
     }
     refresh_task.abort();
     backup_task.abort();
+    watchdog_task.abort();
+    if *lost_rx.borrow() {
+        return Err(Error::new(503, "listener_lost"));
+    }
     Ok(Value::Null)
+}
+const WATCHDOG_INTERVAL: Duration = Duration::from_secs(15);
+const WATCHDOG_FAILURES: u32 = 3;
+fn probe_address(local: std::net::SocketAddr) -> std::net::SocketAddr {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let ip = match local.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    std::net::SocketAddr::new(ip, local.port())
+}
+/// True when the listener answers an HTTP request with any status line.
+async fn probe_listener(addr: std::net::SocketAddr) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let attempt = async {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.ok()?;
+        stream
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: posserver\r\nConnection: close\r\n\r\n")
+            .await
+            .ok()?;
+        let mut head = [0u8; 5];
+        stream.read_exact(&mut head).await.ok()?;
+        (&head == b"HTTP/").then_some(())
+    };
+    matches!(
+        tokio::time::timeout(Duration::from_secs(10), attempt).await,
+        Ok(Some(()))
+    )
+}
+async fn listener_watchdog(addr: std::net::SocketAddr, lost: tokio::sync::watch::Sender<bool>) {
+    let mut timer = tokio::time::interval(WATCHDOG_INTERVAL);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut failures = 0;
+    loop {
+        timer.tick().await;
+        if probe_listener(addr).await {
+            failures = 0;
+            continue;
+        }
+        failures += 1;
+        if failures >= WATCHDOG_FAILURES {
+            eprintln!("listener watchdog: {addr} stopped answering; exiting for restart");
+            let _ = lost.send(true);
+            // Keep the sender alive so receivers observe `true` rather than a closed channel.
+            std::future::pending::<()>().await;
+        }
+    }
+}
+#[cfg(test)]
+mod watchdog_tests {
+    use super::*;
+    #[tokio::test]
+    async fn probe_detects_live_and_dead_listeners() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let app = Router::new().fallback(any(|| async { "ok" }));
+            axum::serve(listener, app).await.unwrap();
+        });
+        assert!(probe_listener(addr).await);
+        server.abort();
+        let _ = server.await;
+        assert!(!probe_listener(addr).await);
+    }
+    #[test]
+    fn wildcard_binds_probe_loopback() {
+        let addr: std::net::SocketAddr = "0.0.0.0:8080".parse().unwrap();
+        assert_eq!(probe_address(addr), "127.0.0.1:8080".parse().unwrap());
+        let addr: std::net::SocketAddr = "100.64.0.1:8080".parse().unwrap();
+        assert_eq!(probe_address(addr), addr);
+    }
 }
 async fn server_backup(app: App, provider: &'static str) {
     let _ = tokio::task::spawn_blocking(move || {

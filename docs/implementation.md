@@ -195,3 +195,19 @@ Changed the retention limit and operational test. Local Cargo tests could not be
 returned `ok`, and backup status reported current/local/Dropbox revision 8 with zero pending and
 no error. The live pruning path has not been exercised because fewer than five revisions are
 currently retained; the cap applies as future backups arrive.
+
+## Listener watchdog — 2026-12-18
+
+posserver twice stayed running but refused connections on its Tailscale bind (runit showed
+`run`, the log was silent). Android destroys sockets bound to an address when that address is
+removed, for example during a Tailscale reconnect. axum then retries `accept` forever without
+exiting. `serve` now sends `GET /healthz` to its own listener every 15 seconds (loopback for a
+wildcard bind); after three failed checks in a row it shuts down cleanly, logs the reason, and
+exits with `listener_lost` so runit restarts it.
+
+Local checks: reproduced the outage in a rootless network namespace (`unshare -rn`, then
+`ss -K -a` on the listener): the old binary stayed alive and refused connections; the new binary
+exited with `listener_lost`. New unit tests cover the probe and the wildcard address. `cargo fmt`,
+Clippy, the contract tests (51), browser tests (14), the deployment test and the other unit tests
+pass. `dropbox_retains_five_revisions_and_retries_failed_retention` fails on the unchanged code too
+(Dropbox revision 6, test expects 3); it was added in the 2026-10-03 change without being run.

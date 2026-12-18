@@ -174,7 +174,10 @@ scripts/phone rollback
 The bind above is this phone's private Tailscale address; use the actual address for another
 phone. Default deployment binds `127.0.0.1:8080`; access it through
 `ssh -L 8080:127.0.0.1:8080 phone`. Start detaches through runit and restarts a crashed
-process. Stop persists across supervisor restarts. Build failure leaves the old service running;
+process. A watchdog sends `/healthz` to the server's own listener every 15 seconds;
+after three failed checks in a row it logs `listener watchdog: ... stopped answering` and exits with
+`listener_lost` so runit restarts it. This covers Android destroying the listening socket
+when the Tailscale address briefly disappears. Stop persists across supervisor restarts. Build failure leaves the old service running;
 activation checks readiness and restarts the previous release if available on failure. Rollback selects the previous
 binary without restoring the database. Release sources and build cache remain for incremental
 builds; prune unused releases manually. Logs append to private `data/posserver/server.log`;
